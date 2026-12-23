@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# gp-schedule-apply - T-0298. The only way the dashboard may change a root cron file.
+# Why: sudoers used to grant "sed -i * /etc/cron.d/*", and GNU sed's "e" command runs
+# shell as root, so any dashboard bug became persistent root. This helper takes a fixed
+# verb + a whitelisted value; no caller-supplied text ever reaches sed or the cron file.
+#
+# Usage: gp-schedule-apply gravity daily|weekly
+
+set -euo pipefail                                     # stop on any error, unset var, or pipe failure
+
+CRON=/etc/cron.d/pihole                               # the only file this helper may touch
+
+usage() {                                             # help text for -h/--help or bad input
+  echo "Usage: gp-schedule-apply gravity daily|weekly" >&2
+}
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac     # --help guard before any work
+
+[ "$(id -u)" -eq 0 ] || { echo "gp-schedule-apply: must run as root (sudo)" >&2; exit 1; }  # writes a root-owned file
+[ "$#" -eq 2 ] || { usage; exit 2; }                 # exactly verb + value, nothing extra
+
+case "$1:$2" in                                       # whitelist every accepted combination
+  gravity:daily)  DOW='*'; DOW_RE='\*' ;;            # every day at 03:30 (DOW_RE = escaped form for the verify regex)
+  gravity:weekly) DOW='0'; DOW_RE='0' ;;              # Sundays at 03:30
+  *) usage; exit 2 ;;                                 # anything else is refused
+esac
+
+[ -f "$CRON" ] || { echo "gp-schedule-apply: $CRON missing" >&2; exit 1; }  # don't create a cron file from scratch
+
+# Retime the gravity line: replace only its 5 schedule fields, keep user + command intact.
+# (The old inline sed matched "root.*", but Pi-hole's gravity line runs as user "pihole", so it never applied.)
+# DOW is one of two literals chosen above, so the expression is fixed.
+sed -E -i "/pihole (updateGravity|-g)/s/^[0-9*][^[:space:]]*([[:space:]]+[^[:space:]]+){4}/30 3   * * ${DOW}/" "$CRON"  # fields 1-5 only
+
+grep -E "pihole (updateGravity|-g)" "$CRON" | grep -qE "^30 3 +\* \* ${DOW_RE}[[:space:]]" || { echo "gp-schedule-apply: gravity line not updated" >&2; exit 1; }  # verify the edit landed
+echo "gravity schedule: $2"                           # confirmation for the dashboard log

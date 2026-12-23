@@ -750,34 +750,6 @@
     .client-mac { color: var(--text-dim); }
     .client-host { color: var(--text); }
 
-    /* Schedule form */
-    .schedule-form { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
-    .schedule-form input, .schedule-form select {
-      background: var(--bg); border: 1px solid var(--border); border-radius: 3px;
-      color: var(--text); font-family: 'Courier New', 'Consolas', monospace;
-      font-size: 10px; padding: 6px 8px;
-    }
-    .schedule-form input:focus, .schedule-form select:focus { outline: none; border-color: var(--green); }
-
-    .day-picker { display: flex; gap: 3px; }
-    .day-btn {
-      width: 26px; height: 24px; font-size: 9px; border: 1px solid var(--border);
-      background: var(--bg); color: var(--text-dim); border-radius: 2px;
-      cursor: pointer; font-family: 'Courier New', 'Consolas', monospace;
-    }
-    .day-btn.active { background: var(--bg3); border-color: var(--green); color: var(--green); }
-
-    .schedule-list { margin-top: 8px; }
-    .schedule-item {
-      display: flex; justify-content: space-between; align-items: center;
-      font-size: 10px; padding: 6px 8px; background: #060a06;
-      border-radius: 3px; margin-bottom: 4px;
-    }
-    .schedule-item .schedule-del {
-      background: none; border: none; color: var(--red); cursor: pointer;
-      font-size: 12px; font-family: 'Courier New', 'Consolas', monospace;
-    }
-
     /* Blocklist freq select */
     .freq-select {
       background: var(--bg); border: 1px solid var(--border); border-radius: 3px;
@@ -1188,10 +1160,6 @@
       /* Rollback bar */
       .rollback-bar { flex-direction: column; gap: 8px; text-align: center; }
       .rollback-actions { justify-content: center; }
-
-      /* Schedule form compact */
-      .schedule-form { gap: 6px; }
-      .day-btn { font-size: 9px; min-width: 28px; min-height: 28px; padding: 4px; }
 
       /* PWA install bar */
       .pwa-install-bar { flex-wrap: wrap; gap: 8px; padding: 10px; }
@@ -2120,33 +2088,6 @@
               <div class="client-list" id="client-list">
                 <div style="font-size:10px;color:var(--text-faint)">Loading...</div>
               </div>
-            </div>
-            <div class="arsenal-card arsenal-card-wide" id="ac-schedules">
-              <div class="arsenal-header">
-                <span class="arsenal-icon">⏰</span>
-                <span class="arsenal-name">Scheduled Modes</span>
-              </div>
-              <div class="arsenal-desc">Auto-switch modes on a schedule</div>
-              <div class="schedule-form">
-                <input type="time" id="sched-time" value="22:00"/>
-                <div class="day-picker" id="day-picker">
-                  <button class="day-btn active" data-day="0">Su</button>
-                  <button class="day-btn active" data-day="1">Mo</button>
-                  <button class="day-btn active" data-day="2">Tu</button>
-                  <button class="day-btn active" data-day="3">We</button>
-                  <button class="day-btn active" data-day="4">Th</button>
-                  <button class="day-btn active" data-day="5">Fr</button>
-                  <button class="day-btn active" data-day="6">Sa</button>
-                </div>
-                <select class="freq-select" id="sched-mode">
-                  <option value="isp">ISP</option>
-                  <option value="zerotrust">Zero Trust</option>
-                  <option value="doublehop">Double Hop</option>
-                  <option value="zhop">Z-HOP</option>
-                </select>
-                <button class="arsenal-btn" onclick="addSchedule()">ADD</button>
-              </div>
-              <div class="schedule-list" id="schedule-list"></div>
             </div>
             <div class="arsenal-card arsenal-card-wide" id="ac-blocked">
               <div class="arsenal-header">
