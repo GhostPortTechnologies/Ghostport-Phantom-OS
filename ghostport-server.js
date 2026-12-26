@@ -579,7 +579,22 @@ app.post("/api/auth/totp/verify", (req, res) => {
 });
 
 // TOTP status (public — lets login page know which UI to show)
+// Session validation helper (mirrors the main auth middleware) — gates the
+// pre-middleware TOTP routes so they cannot be reached unauthenticated.
+// SEC-TOTP-PREAUTH (2026-08-30): /status leaked TOTP/provision state and
+// /reset-request was an unauthenticated, CSRF-able pre-auth reset trigger.
+function getValidSession(req) {
+  const token = getCookie(req, "gp-session");
+  if (token && sessions.has(token)) {
+    const s = sessions.get(token);
+    if (Date.now() - s.created < SESSION_TTL && (!s.absoluteExpiry || Date.now() < s.absoluteExpiry)) return s;
+    sessions.delete(token);
+  }
+  return null;
+}
+
 app.get("/api/auth/totp/status", (req, res) => {
+  if (!getValidSession(req)) return res.status(401).json({ ok: false, error: "Not authenticated" });
   const auth = readAuth();
   res.json({
     ok: true,
@@ -591,6 +606,15 @@ app.get("/api/auth/totp/status", (req, res) => {
 // Fleet TOTP reset request (public — consumer "forgot access?" flow)
 let resetRequestAttempts = { count: 0, resetAt: 0 };
 app.post("/api/auth/totp/reset-request", async (req, res) => {
+  // SEC-TOTP-PREAUTH: require an authenticated session + CSRF token before this
+  // route may trigger a fleet TOTP reset. Was reachable pre-auth and CSRF-able,
+  // letting any LAN device / cross-origin page strip the admin second factor.
+  const _sess = getValidSession(req);
+  if (!_sess) return res.status(401).json({ ok: false, error: "Not authenticated" });
+  {
+    const _csrf = req.headers["x-csrf-token"];
+    if (!_csrf || _csrf !== _sess.csrf) return res.status(403).json({ ok: false, error: "Invalid CSRF token" });
+  }
   // Rate limit: 3 per hour
   const now = Date.now();
   if (now > resetRequestAttempts.resetAt) { resetRequestAttempts = { count: 0, resetAt: now + 3600000 }; }
@@ -700,6 +724,70 @@ app.post("/api/fleet/activate", async (req, res) => {
       return res.status(409).json({ ok: false, error: "Device already activated. Use the login page." });
     }
 
+    // Skipped-subscription mode is setup-complete, not first-boot. Without this,
+    // a LAN/AP client could POST a format-valid key to take over admin creds,
+    // WiFi, Pi-hole, and TOTP on a device "used without subscription" and lock
+    // out the operator. Converting skipped -> activated must go through an
+    // authenticated admin session, not this unauthenticated endpoint. (T-0277)
+    {
+      const _a = readAuth();
+      if (_a && _a.skippedActivation) {
+        return res.status(409).json({ ok: false, error: "Device is in use without a subscription. Sign in as admin to activate." });
+      }
+    }
+
+    // ── SECURITY (fail-closed) gate — SEC-ACTIVATE-FAILOPEN (2026-08-30) ──────
+    // Authoritatively validate this activation with the Fleet BEFORE committing
+    // or returning ANY credential. Everything below (passcode generation,
+    // auth.json provisioned:true, Wi-Fi/Pi-hole creds, and the JSON response
+    // carrying the passcode / Wi-Fi password / TOTP secret / backup codes)
+    // previously ran even when the Fleet rejected the key, timed out, or was
+    // unreachable (fail-OPEN) — letting an unauthenticated caller on an
+    // unprovisioned device obtain admin credentials with any format-valid key.
+    // Abort with NO writes and NO secrets unless the Fleet returns an
+    // authoritative success (HTTP 200 + device id).
+    let fleetReg;
+    {
+      let gateToken;
+      for (const f of ["/etc/phantom/fleet-auth.json", "/etc/phantom/fleet.json"]) {
+        try { const t = JSON.parse(fs.readFileSync(f, "utf8")).fleet_token; if (t) { gateToken = t; break; } } catch {}
+      }
+      if (!gateToken) {
+        return res.status(503).json({ ok: false, error: "Activation unavailable: provisioning token missing. Contact support." });
+      }
+      const gateSerial = (() => {
+        try { const c = fs.readFileSync("/proc/cpuinfo", "utf8"); const m = c.match(/Serial\s*:\s*(\S+)/); return m ? m[1] : "unknown"; }
+        catch { return "unknown"; }
+      })();
+      const gateBody = JSON.stringify({ serial: gateSerial, name: require("os").hostname(), firmware_version: "0.1.0", hardware: "pi5", license_key });
+      try {
+        fleetReg = await new Promise((resolve, reject) => {
+          const gReq = http.request("http://10.66.66.1:8080/fleet/devices/register", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(gateBody), "Authorization": "Bearer " + gateToken },
+            timeout: 15000
+          }, gRes => {
+            let data = ""; gRes.on("data", c => data += c);
+            gRes.on("end", () => { let b = null; try { b = JSON.parse(data); } catch {} resolve({ status: gRes.statusCode, body: b }); });
+          });
+          gReq.on("error", reject);
+          gReq.on("timeout", () => { gReq.destroy(); reject(new Error("timeout")); });
+          gReq.write(gateBody); gReq.end();
+        });
+      } catch (e) {
+        console.error("[Fleet] Activation validation unreachable:", e.message);
+        return res.status(502).json({ ok: false, error: "Activation could not be verified with the fleet. No changes made. Try again." });
+      }
+      // T-0501: the fleet answers a NEW registration with 201 (200 = already registered). Accepting only 200 would refuse
+      // every first activation.
+      if (!(fleetReg && (fleetReg.status === 200 || fleetReg.status === 201) && fleetReg.body && fleetReg.body.device && fleetReg.body.device.id)) {
+        console.error("[Fleet] Activation rejected / non-authoritative:", fleetReg && fleetReg.status);
+        const gmsg = (fleetReg && fleetReg.body && fleetReg.body.error) || "License could not be validated. No changes made.";
+        const gcode = (fleetReg && fleetReg.status >= 400 && fleetReg.status < 500) ? fleetReg.status : 502;
+        return res.status(gcode).json({ ok: false, error: gmsg });
+      }
+    }
+
     // Generate device passcode
     const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
     const passParts = [];
@@ -746,72 +834,30 @@ app.post("/api/fleet/activate", async (req, res) => {
       exec("systemctl restart hostapd", () => {});
     }
 
-    // Fleet registration
-    let fleetStatus = "not registered";
-    const serial = (() => {
+    // Fleet registration was authoritatively validated in the security gate
+    // above (fail-closed). Reuse that result and persist fleet.json — do NOT
+    // re-register (avoids a second, fail-open registration round-trip).
+    let fleetStatus = "registered";
+    const serial = (fleetReg.body.device.serial) || (() => {
       try {
         const cpuinfo = fs.readFileSync("/proc/cpuinfo", "utf8");
         const m = cpuinfo.match(/Serial\s*:\s*(\S+)/);
         return m ? m[1] : "unknown";
       } catch { return "unknown"; }
     })();
-    const hostname = require("os").hostname();
-
     try {
-      const fleetServer = "http://10.66.66.1:8080";
-      // Use provisioning auth (baked during manufacturing) — fleet.json doesn't exist yet at activation time
-      const fleetToken = (() => {
-        // Try fleet-auth.json first (manufacturing provisioned), then fleet.json as fallback
-        for (const f of ["/etc/phantom/fleet-auth.json", "/etc/phantom/fleet.json"]) {
-          try { const t = JSON.parse(fs.readFileSync(f, "utf8")).fleet_token; if (t) return t; } catch {}
-        }
-        throw new Error("Fleet token not found — device needs fleet-auth.json from provisioning");
-      })();
-      const regBody = JSON.stringify({
-        serial, name: hostname, firmware_version: "0.1.0",
-        hardware: "pi5", license_key
-      });
-
-      const regResult = await new Promise((resolve, reject) => {
-        const regReq = http.request(fleetServer + "/fleet/devices/register", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Content-Length": Buffer.byteLength(regBody),
-            "Authorization": "Bearer " + fleetToken
-          },
-          timeout: 15000
-        }, regRes => {
-          let data = "";
-          regRes.on("data", c => data += c);
-          regRes.on("end", () => {
-            try { resolve(JSON.parse(data)); } catch { resolve({}); }
-          });
-        });
-        regReq.on("error", () => resolve({}));
-        regReq.on("timeout", () => { regReq.destroy(); resolve({}); });
-        regReq.write(regBody);
-        regReq.end();
-      });
-
-      if (regResult.device && regResult.device.id) {
-        const fleetConf = {
-          device_id: regResult.device.id,
-          serial,
-          license_key,
-          fleet_server: "http://10.66.66.1:8080"
-        };
-        fs.writeFileSync("/etc/phantom/fleet.json", JSON.stringify(fleetConf, null, 2));
-        fs.chmodSync("/etc/phantom/fleet.json", 0o600);
-        fleetStatus = "registered";
-        console.log("[Fleet] Device registered:", regResult.device.id);
-      } else {
-        console.log("[Fleet] Registration response: status", regResult.status || "unknown");
-        fleetStatus = "registration pending";
-      }
+      const fleetConf = {
+        device_id: fleetReg.body.device.id,
+        serial,
+        license_key,
+        fleet_server: "http://10.66.66.1:8080"
+      };
+      fs.writeFileSync("/etc/phantom/fleet.json", JSON.stringify(fleetConf, null, 2));
+      fs.chmodSync("/etc/phantom/fleet.json", 0o600);
+      console.log("[Fleet] Device registered:", fleetReg.body.device.id);
     } catch (e) {
-      console.error("[Fleet] Registration error:", e.message);
-      fleetStatus = "offline — will retry";
+      console.error("[Fleet] fleet.json write error:", e.message);
+      fleetStatus = "registered (config write pending)";
     }
 
     // Auto-generate TOTP for new activations
@@ -879,12 +925,15 @@ app.use((req, res, next) => {
 
 // ── public read-only API routes (no auth, used by waybar/widgets) ────
 const PUBLIC_API_ROUTES = ["/api/status", "/api/threat/summary", "/api/system/version"];
+// T-0298: loopback peers only. "trust proxy" is false, so req.ip is the real socket peer (not spoofable via X-Forwarded-For).
+const LOOPBACK_IPS = ["127.0.0.1", "::1", "::ffff:127.0.0.1"]; // T-0298: same set the widget-token check below uses
 
 // ── session middleware (everything below requires auth) ────
 
 app.use((req, res, next) => {
   // Allow public read-only endpoints through without auth
-  if (req.method === "GET" && PUBLIC_API_ROUTES.includes(req.path)) {
+  // T-0298: only for on-device callers (waybar/widgets hit localhost:4200); LAN clients must log in like any other route
+  if (req.method === "GET" && PUBLIC_API_ROUTES.includes(req.path) && LOOPBACK_IPS.includes(req.ip)) {
     return next();
   }
   // Local widget token bypass (localhost only, no CSRF needed for bearer auth)
@@ -2494,7 +2543,6 @@ app.get("/api/tools/backup", async (req, res) => {
     if (backup.hostapd) {
       backup.hostapd = backup.hostapd.replace(/^wpa_passphrase=.*$/m, 'wpa_passphrase=REDACTED');
     }
-    // Include schedules from arsenal
     try { backup.arsenal = JSON.parse(backup.arsenal); } catch { /* keep as string */ }
     backup.exportDate = new Date().toISOString();
     backup.version = "1.2";
@@ -2864,7 +2912,7 @@ const ARSENAL_FILE = "/etc/phantom/arsenal.json";
 
 function readArsenal() {
   try { return JSON.parse(fs.readFileSync(ARSENAL_FILE, "utf8")); }
-  catch { return { killSwitch: false, encryptedDns: false, macRandomization: false, blocklistFreq: "weekly", schedules: [], tcpScrub: false, ghostMode: false }; }
+  catch { return { killSwitch: false, encryptedDns: false, macRandomization: false, blocklistFreq: "weekly", tcpScrub: false, ghostMode: false }; }
 }
 
 function writeArsenal(data) {
@@ -3184,7 +3232,6 @@ app.get("/api/arsenal/status", async (req, res) => {
       })(),
       piholeConnected: piholeSid !== null,
       blocklistFreq: arsenal.blocklistFreq,
-      schedules: arsenal.schedules || [],
       wg0: wg.out.trim(),
       clientCount: leaseOut ? leaseOut.split("\n").filter(Boolean).length : 0,
     });
@@ -3292,12 +3339,9 @@ app.post("/api/arsenal/blocklist", async (req, res) => {
     return res.status(400).json({ ok: false, error: "Invalid frequency" });
   }
   try {
-    const cronFile = "/etc/cron.d/pihole";
-    if (freq === "daily") {
-      await run(`sudo sed -i '/pihole updateGravity\\|pihole -g/s/^[0-9].*\\(root.*\\)/30 3 * * * \\1/' '${cronFile}'`);
-    } else {
-      await run(`sudo sed -i '/pihole updateGravity\\|pihole -g/s/^[0-9].*\\(root.*\\)/30 3 * * 0 \\1/' ${cronFile}`);
-    }
+    // T-0298: root helper owns the sed expression; sudoers no longer grants "sed -i * /etc/cron.d/*" (GNU sed "e" = root exec)
+    const r = await run(`sudo /usr/local/bin/gp-schedule-apply gravity ${freq}`); // freq already whitelisted to daily|weekly above
+    if (!r.ok) throw new Error("gp-schedule-apply failed: " + (r.err || r.out)); // T-0298: surface helper failure instead of reporting success
     await withArsenal(arsenal => { arsenal.blocklistFreq = freq; });
     res.json({ ok: true, freq });
   } catch (e) {
@@ -3699,64 +3743,6 @@ app.post("/api/arsenal/covertraffic", async (req, res) => {
   } catch (e) {
     console.error("[Arsenal] Cover traffic toggle failed:", e.message);
     res.status(500).json({ ok: false, error: "Operation failed" });
-  }
-});
-
-/**
- * POST /api/arsenal/schedules — { time: "HH:MM", days: [0-6], mode: "isp"|... }
- */
-app.post("/api/arsenal/schedules", async (req, res) => {
-  const { time, days, mode } = req.body;
-  const valid = ["isp", "zerotrust", "doublehop", "zhop"];
-  if (!time || !Array.isArray(days) || !valid.includes(mode)) {
-    return res.status(400).json({ ok: false, error: "Invalid schedule parameters" });
-  }
-  if (!/^\d{1,2}:\d{2}$/.test(time)) {
-    return res.status(400).json({ ok: false, error: "Invalid time format (use HH:MM)" });
-  }
-  if (!days.every(d => Number.isInteger(d) && d >= 0 && d <= 6)) {
-    return res.status(400).json({ ok: false, error: "Invalid days (must be integers 0-6)" });
-  }
-  try {
-    const [hour, minute] = time.split(":");
-    if (parseInt(hour) > 23 || parseInt(minute) > 59) {
-      return res.status(400).json({ ok: false, error: "Invalid time value" });
-    }
-    const id = Date.now().toString(36) + crypto.randomBytes(2).toString("hex");
-    const dayStr = days.join(",");
-    const cronLine = `${minute} ${hour} * * ${dayStr} root /usr/local/bin/gp-mode ${mode} --no-rollback # gp-schedule-${id}`;
-
-    // Ensure cron file exists
-    await run("sudo touch /etc/cron.d/ghostport-schedules && sudo chmod 644 /etc/cron.d/ghostport-schedules");
-    const tmpSched = gpTmpFile("gp-sched") + ".txt";
-    fs.writeFileSync(tmpSched, cronLine + "\n");
-    await run(`cat ${tmpSched} | sudo tee -a /etc/cron.d/ghostport-schedules > /dev/null`);
-    try { fs.unlinkSync(tmpSched); } catch {}
-
-    await withArsenal(arsenal => { arsenal.schedules.push({ id, time, days, mode }); });
-    res.json({ ok: true, schedule: { id, time, days, mode } });
-  } catch (e) {
-    console.error("[GhostPort] Error:", e.message);
-    res.status(500).json({ ok: false, error: "Operation failed" });
-  }
-});
-
-/**
- * DELETE /api/arsenal/schedules/:id
- */
-app.delete("/api/arsenal/schedules/:id", async (req, res) => {
-  const { id } = req.params;
-  // Sanitize ID to prevent command injection
-  if (!/^[a-z0-9]+$/.test(id)) {
-    return res.status(400).json({ ok: false, error: "Invalid schedule ID" });
-  }
-  try {
-    await run(`sudo sed -i '/gp-schedule-${id}/d' /etc/cron.d/ghostport-schedules`);
-    await withArsenal(arsenal => { arsenal.schedules = (arsenal.schedules || []).filter(s => s.id !== id); });
-    res.json({ ok: true });
-  } catch (e) {
-    console.error("[Arsenal] Schedule delete error:", e.message);
-    res.status(500).json({ ok: false, error: "Failed to delete schedule" });
   }
 });
 
@@ -5036,9 +5022,12 @@ process.on("unhandledRejection", (reason) => {
 });
 
 // ── start ──────────────────────────────────────────────────
-// HTTP — primary, no SSL warnings for customers
-http.createServer(app).listen(PORT, "0.0.0.0", () => {
-  console.log(`  ☠  HTTP  running on port ${PORT}`);
+// HTTP — loopback ONLY. Internal gp-* tools hit 127.0.0.1:4200; LAN/AP clients
+// must use 4201 (TLS 1.3). Bound to 127.0.0.1 (was 0.0.0.0) to close cleartext-
+// admin-API exposure on the LAN — verified 2026-06-07, no programmatic consumer
+// uses the LAN IP on 4200.
+http.createServer(app).listen(PORT, "127.0.0.1", () => {
+  console.log(`  ☠  HTTP  running on 127.0.0.1:${PORT} (loopback only)`);
   logActivity("system", "GhostPort server started");
 });
 

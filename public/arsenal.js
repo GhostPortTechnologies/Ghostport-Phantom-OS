@@ -179,9 +179,6 @@ function updateArsenalUI(data) {
 
   // Pi-hole connection
   updatePiholeSetupBanner(data.piholeConnected);
-
-  // Schedules
-  renderSchedules(data.schedules || []);
 }
 
 async function fetchArsenalStatus() {
@@ -592,76 +589,6 @@ async function submitDomain(action) {
 }
 
 // ── Schedules ───────────────────────────────────────────────
-
-document.querySelectorAll("#day-picker .day-btn").forEach(btn => {
-  btn.addEventListener("click", () => btn.classList.toggle("active"));
-});
-
-function renderSchedules(schedules) {
-  const list = document.getElementById("schedule-list");
-  if (!schedules.length) {
-    list.innerHTML = '<div style="font-size:10px;color:var(--text-faint);padding:4px 0">No schedules set</div>';
-    return;
-  }
-  list.innerHTML = schedules.map(s => {
-    const dayLabels = s.days.map(d => DAY_NAMES[d]).join(", ");
-    return `<div class="schedule-item">
-      <span style="color:var(--green)">${escapeHtml(s.time)}</span>
-      <span style="color:var(--text-dim)">${escapeHtml(dayLabels)}</span>
-      <span style="color:var(--text)">${escapeHtml(s.mode.toUpperCase())}</span>
-      <button class="schedule-del" data-sched-id="${escapeHtml(s.id)}">&times;</button>
-    </div>`;
-  }).join("");
-  // Bind delete buttons via event delegation (no inline onclick)
-  list.querySelectorAll(".schedule-del[data-sched-id]").forEach(btn => {
-    btn.addEventListener("click", () => deleteSchedule(btn.dataset.schedId));
-  });
-}
-
-async function addSchedule() {
-  const time = document.getElementById("sched-time").value;
-  const mode = document.getElementById("sched-mode").value;
-  const days = [];
-  document.querySelectorAll("#day-picker .day-btn.active").forEach(btn => {
-    days.push(parseInt(btn.dataset.day));
-  });
-
-  if (!time || !days.length) {
-    log("Schedule: pick a time and at least one day", "warn");
-    return;
-  }
-
-  log(`Adding schedule: ${mode.toUpperCase()} at ${time}...`, "info");
-  try {
-    const res = await fetch(ARSENAL_API + "/api/arsenal/schedules", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ time, days, mode }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      log(`Schedule added: ${mode.toUpperCase()} at ${time}`, "success");
-      await fetchArsenalStatus();
-    } else {
-      log("Schedule failed: " + data.error, "error");
-    }
-  } catch (e) {
-    log("Schedule error: " + e.message, "error");
-  }
-}
-
-async function deleteSchedule(id) {
-  try {
-    const res = await fetch(ARSENAL_API + "/api/arsenal/schedules/" + id, { method: "DELETE" });
-    const data = await res.json();
-    if (data.ok) {
-      log("Schedule removed", "success");
-      await fetchArsenalStatus();
-    }
-  } catch (e) {
-    log("Delete schedule error: " + e.message, "error");
-  }
-}
 
 // ── Passcode & Session ──────────────────────────────────────
 

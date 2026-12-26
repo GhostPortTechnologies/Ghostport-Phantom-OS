@@ -34,7 +34,7 @@ sudo gp-mode zhop
 - Pi-hole integration — blocks ads, trackers, and malware domains network-wide
 - DoH/DoT blocking — phones cannot bypass DNS filtering
 - WireGuard VPN — one of the fastest VPN protocols available
-- Web dashboard — pirate-themed command deck on port 4200
+- Web dashboard — pirate-themed command deck at `https://YOUR_PI_IP:4201`
 - Mobile-friendly PWA — installable from Safari (iOS) or Chrome (Android) via "Add to Home Screen"
 - Auto-starts on boot — fully managed by systemd
 - nftables firewall — modern, fast, battle-tested
@@ -85,7 +85,7 @@ Ghostport-Phantom-OS/
 │   └── zhop.nft            # WireGuard + DNS lockdown mode
 ├── scripts/                # system scripts installed to /usr/local/bin/gp-*
 ├── systemd/                # systemd unit files
-├── ghostport-server.js     # Node.js Express API server (port 4200)
+├── ghostport-server.js     # Node.js Express API server (HTTPS on 4201, HTTP on 4200 for the router itself)
 ├── public/                 # dashboard SPA (vanilla JS)
 ├── desktop/                # GTK3 desktop apps (labwc/Wayland)
 ├── daemons/                # background daemons (watchdogs, guards)
@@ -101,16 +101,14 @@ Ghostport-Phantom-OS/
 
 ## API
 
-The Phantom OS API runs on port 4200. See `ghostport-server.js` for all endpoints — key ones documented inline with JSDoc.
+The Phantom OS API answers on HTTPS port 4201. Plain HTTP on port 4200 answers only on the router itself. Every call from another device needs a login. See `ghostport-server.js` for all endpoints — key ones documented inline with JSDoc.
 
 ```bash
-# Get current status
-curl http://YOUR_PI_IP:4200/api/status
+# Get current status (run this on the router)
+curl http://127.0.0.1:4200/api/status
 
-# Switch to Z-HOP mode
-curl -X POST http://YOUR_PI_IP:4200/api/mode \
-  -H "Content-Type: application/json" \
-  -d '{"mode":"zhop"}'
+# Switch to Z-HOP mode (run this on the router)
+sudo gp-mode zhop
 ```
 
 ---
